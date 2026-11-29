@@ -1,10 +1,10 @@
 # live-docs-mcp
 
-A small Context7-inspired MCP server for public library docs. It fetches up to four pages concurrently with Olostep and returns ranked Markdown excerpts with source links. SQLite FTS5 ranks results with BM25 and caches pages for 24 hours by default.
+A single-file, Context7-inspired MCP server for public library docs. The Olostep Python SDK finds and fetches up to four pages concurrently. SQLite FTS5 ranks Markdown excerpts with BM25 and caches them for 24 hours by default.
 
 ## Setup
 
-From the repo directory, use Python 3.11+ with SQLite FTS5 and an [Olostep API key](https://docs.olostep.com/get-started/authentication).
+Use Python 3.11–3.13 with SQLite FTS5 and an [Olostep API key](https://docs.olostep.com/get-started/authentication). Run these commands from the repo directory.
 
 ```sh
 python -m venv .venv
@@ -41,7 +41,7 @@ The database defaults to `~/.live-docs-mcp/docs.sqlite3`. Set `LIVE_DOCS_DB` to 
 
 ```sh
 python -m unittest discover -s tests -v
-python benchmark.py
+python -m tests.benchmark
 ```
 
 The tests run offline. The benchmark uses Olostep credits and reports cold and warm lookup times.

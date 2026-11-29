@@ -5,14 +5,15 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from urllib.parse import urlsplit
 
-import httpx
+from olostep import AsyncOlostep, RetryStrategy
+from olostep.backend.transport_protocol import RawAPIResponse
+from server import Cache, Documentation, chunk_markdown
 
 
 class MarkdownTests(unittest.TestCase):
     def test_fenced_headings_and_long_sections(self):
-        from chunking import chunk_markdown
-
         markdown = "# Guide\nintro\n```python\n# code comment\nprint(1)\n```\n## Setup\n" + "word " * 80
         chunks = chunk_markdown(markdown, limit=80)
         self.assertIn(("Guide", "intro\n```python\n# code comment\nprint(1)\n```"), chunks)
@@ -22,40 +23,41 @@ class MarkdownTests(unittest.TestCase):
 
 class RetrievalTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from doc_index import Cache
-        from olostep_api import Olostep
-        from server import Documentation
-
         directory = self.enterContext(TemporaryDirectory())
         self.path = Path(directory) / "docs.sqlite3"
         self.now = 1000
         self.calls = []
         self.active = self.peak = 0
-        self.changed = self.fail_scrape = False
+        self.changed = self.fail_scrape = self.page_not_found = False
         self.no_links = False
-        http = await self.enterAsyncContext(httpx.AsyncClient(
-            base_url="https://api.olostep.com/v1/",
-            transport=httpx.MockTransport(self.respond),
+        self.malformed = ""
+        self.api = await self.enterAsyncContext(AsyncOlostep(
+            api_key="offline-test", _transport=self, retry_strategy=RetryStrategy(max_retries=1),
         ))
-        self.api = Olostep(http)
         self.cache = Cache(self.path)
         self.docs = Documentation(self.api, self.cache, ttl=10, clock=lambda: self.now)
         self.args = ("Example", "timeouts", "docs.example.com")
 
-    async def respond(self, request):
-        data = json.loads(request.content)
-        self.calls.append(request.url.path)
-        if request.url.path.endswith("searches"):
+    async def close(self):
+        pass
+
+    async def request(self, request):
+        data = request.json
+        path = urlsplit(request.url).path
+        self.calls.append(path)
+        if path == self.malformed:
+            return RawAPIResponse(200, {}, "[]")
+        if path.endswith("searches"):
             self.assertEqual(data["include_domains"], ["docs.example.com"])
-            if self.no_links:
-                return httpx.Response(200, json={"result": {"links": []}})
-            return httpx.Response(200, json={"result": {"links": [
+            links = [] if self.no_links else [
                 {"url": "https://docs.example.com/timeouts#details", "title": "Timeouts"},
                 {"url": "https://docs.example.com/overview", "title": "Overview"},
                 {"url": "https://docs.example.com.evil.example/timeouts", "title": "Spoof"},
                 {"url": "https://docs.example.com/timeouts", "title": "Duplicate"},
-            ]}})
-        self.assertEqual(data["max_age"], 0)
+            ]
+            return RawAPIResponse(200, {}, json.dumps({
+                "id": "search_test", "created": 1000, "query": data["query"], "result": {"links": links},
+            }))
         self.assertEqual(data["formats"], ["markdown"])
         url = data["url_to_scrape"]
         self.assertIn(url, {"https://docs.example.com/timeouts", "https://docs.example.com/overview"})
@@ -64,11 +66,15 @@ class RetrievalTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.01)
         self.active -= 1
         if self.fail_scrape and url.endswith("timeouts"):
-            return httpx.Response(503)
+            return RawAPIResponse(503, {}, "{}")
         body = "# Timeouts\nSet timeouts using " + ("new_setting." if self.changed else "old_setting.")
         if url.endswith("overview"):
             body = "# Overview\nA general overview mentioning timeouts."
-        return httpx.Response(200, json={"result": {"markdown_content": body}})
+        status = 404 if self.page_not_found and url.endswith("timeouts") else 200
+        return RawAPIResponse(200, {}, json.dumps({
+            "id": "scrape_test", "created": 1000, "url": url,
+            "result": {"markdown_content": body, "page_metadata": {"status_code": status}},
+        }))
 
     async def test_cold_discovery_filters_urls_and_scrapes_concurrently(self):
         result = await self.docs.search(*self.args)
@@ -78,9 +84,6 @@ class RetrievalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["matches"][0]["url"], "https://docs.example.com/timeouts")
 
     async def test_warm_lookup_survives_reopening_the_database(self):
-        from doc_index import Cache
-        from server import Documentation
-
         first = await self.docs.search(*self.args)
         self.calls.clear()
         reopened = Documentation(self.api, Cache(self.path), ttl=10, clock=lambda: self.now)
@@ -128,6 +131,35 @@ class RetrievalTests(unittest.IsolatedAsyncioTestCase):
         await self.docs.search(*self.args)
         result = self.cache.rank(["https://docs.example.com/overview"], '"timeout"* OR timeouts )', 2)
         self.assertEqual([item["heading"] for item in result], ["Overview"])
+
+    async def test_target_http_error_is_not_indexed(self):
+        self.page_not_found = True
+        result = await self.docs.search(*self.args)
+        self.assertEqual(result["pages"], 1)
+        self.assertEqual(result["matches"][0]["heading"], "Overview")
+        self.assertTrue(result["warnings"])
+
+    async def test_new_topic_reuses_fresh_pages_from_prior_discovery(self):
+        await self.docs.search(*self.args)
+        self.calls.clear()
+        await self.docs.search("Example", "general overview", "docs.example.com")
+        self.assertEqual(self.calls, ["/v1/searches"])
+
+    async def test_malformed_search_response_keeps_previous_discovery(self):
+        await self.docs.search(*self.args)
+        self.now += 10
+        self.malformed = "/v1/searches"
+        result = await self.docs.search(*self.args)
+        self.assertEqual(result["pages"], 2)
+        self.assertIn("Using previous discovery", result["warnings"][0])
+
+    async def test_malformed_scrape_response_keeps_previous_pages(self):
+        await self.docs.search(*self.args)
+        self.now += 10
+        self.malformed = "/v1/scrapes"
+        result = await self.docs.search(*self.args)
+        self.assertEqual(result["pages"], 2)
+        self.assertEqual(len(result["stale_sources"]), 2)
 
     async def test_stdio_subprocess_returns_ranked_excerpts_from_persistent_cache(self):
         from mcp import Client, StdioServerParameters
